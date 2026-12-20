@@ -1,30 +1,44 @@
 # src/data.py
-import random
-from collections import defaultdict
-from torch.utils.data import ConcatDataset, Subset, DataLoader
-from torchvision import datasets, transforms as T
+import json
+from pathlib import Path
+from PIL import Image
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms as T
 
+ROOT = Path(__file__).resolve().parent.parent
+MASKED_DIR = ROOT / "data" / "masked"
 MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
-train_tf = T.Compose([T.RandomResizedCrop(224, scale=(0.7, 1.0)), T.RandomHorizontalFlip(),
-                      T.ColorJitter(0.2, 0.2, 0.2), T.ToTensor(), T.Normalize(MEAN, STD)])
-val_tf = T.Compose([T.Resize(256), T.CenterCrop(224), T.ToTensor(), T.Normalize(MEAN, STD)])
 
-def stratified_split(labels, num_classes, frac=0.8, seed=42):
-    rng, by_class = random.Random(seed), defaultdict(list)
-    for i, y in enumerate(labels):
-        if y < num_classes:
-            by_class[y].append(i)
-    tr, va = [], []
-    for idxs in by_class.values():
-        rng.shuffle(idxs); cut = int(frac * len(idxs))
-        tr += idxs[:cut]; va += idxs[cut:]
-    return tr, va
+train_tf = T.Compose([T.Resize((256, 256)), T.RandomResizedCrop(224, scale=(0.7, 1.0)),
+                      T.RandomHorizontalFlip(), T.ColorJitter(0.3, 0.3, 0.3),
+                      T.ToTensor(), T.Normalize(MEAN, STD)])
+val_tf = T.Compose([T.Resize((224, 224)), T.ToTensor(), T.Normalize(MEAN, STD)])
 
-def get_pet_loaders(root="data", num_classes=20, batch_size=64):
-    load = lambda tf: ConcatDataset([datasets.OxfordIIITPet(root, split=s, download=True, transform=tf)
-                                     for s in ("trainval", "test")])
-    tr_ds, va_ds = load(train_tf), load(val_tf)
-    labels = [l for d in tr_ds.datasets for l in d._labels]
-    tr, va = stratified_split(labels, num_classes)
-    return (DataLoader(Subset(tr_ds, tr), batch_size, shuffle=True),
-            DataLoader(Subset(va_ds, va), batch_size))
+class FrameDataset(Dataset):
+    def __init__(self, items, classes, tf):
+        self.items, self.tf = items, tf
+        self.idx = {c: i for i, c in enumerate(classes)}
+    def __len__(self):
+        return len(self.items)
+    def __getitem__(self, i):
+        m = self.items[i]
+        img = Image.open(MASKED_DIR / m["file"]).convert("RGB")
+        return self.tf(img), self.idx[m["label"]]
+
+def time_split(meta, n_chunks=10, val_chunks=(2, 7)):
+    """Cut each video into 10 time chunks; 2 whole chunks go to val, so
+    val contains angles the model never saw (no near-duplicate leakage)."""
+    train, val = [], []
+    for m in meta:
+        chunk = min(int(m["t"] * n_chunks), n_chunks - 1)
+        (val if chunk in val_chunks else train).append(m)
+    return train, val
+
+def get_frame_loaders(batch_size=64):
+    meta = json.load(open(MASKED_DIR / "meta.json"))
+    classes = sorted({m["label"] for m in meta})
+    train, val = time_split(meta)
+    print(f"{len(classes)} classes | {len(train)} train / {len(val)} val")
+    return (DataLoader(FrameDataset(train, classes, train_tf), batch_size, shuffle=True),
+            DataLoader(FrameDataset(val, classes, val_tf), batch_size),
+            classes)

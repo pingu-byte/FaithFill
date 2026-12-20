@@ -3,7 +3,8 @@ from pathlib import Path
 
 BASE = "https://storage.googleapis.com/objectron"
 INDEX = "https://raw.githubusercontent.com/google-research-datasets/Objectron/master/index/{}_annotations_train"
-PLAN = {"cup": 3, "shoe": 3, "bottle": 3, "book": 3, "camera": 3, "laptop": 3, "cereal_box": 2}  # = 20
+# PLAN = {"cup": 3, "shoe": 3, "bottle": 3, "book": 3, "camera": 3, "laptop": 3, "cereal_box": 2}  # = 20
+PLAN = {"cup": 20}
 
 ROOT = Path(__file__).resolve().parent.parent      # src/ → FaithFill/
 VIDEO_DIR = ROOT / "data" / "video"

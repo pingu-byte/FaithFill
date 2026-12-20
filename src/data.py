@@ -25,13 +25,18 @@ class FrameDataset(Dataset):
         img = Image.open(MASKED_DIR / m["file"]).convert("RGB")
         return self.tf(img), self.idx[m["label"]]
 
-def time_split(meta, n_chunks=10, val_chunks=(2, 7)):
-    """Cut each video into 10 time chunks; 2 whole chunks go to val, so
-    val contains angles the model never saw (no near-duplicate leakage)."""
+def time_split(meta, n_chunks=10, val_chunks=(2, 7), gap=1):
+    """Cut each video into 10 time chunks; 2 whole chunks go to val.
+    Chunks within `gap` of a val chunk are dropped, so val angles are
+    far from any training frame (no near-duplicate leakage)."""
+    skip = {c + d for c in val_chunks for d in range(-gap, gap + 1)} - set(val_chunks)
     train, val = [], []
     for m in meta:
         chunk = min(int(m["t"] * n_chunks), n_chunks - 1)
-        (val if chunk in val_chunks else train).append(m)
+        if chunk in val_chunks:
+            val.append(m)
+        elif chunk not in skip:
+            train.append(m)
     return train, val
 
 def get_frame_loaders(batch_size=64):

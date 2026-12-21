@@ -226,3 +226,5 @@ data/
 videos/
 frames/
 *.pt
+lora_toy/
+figures/

@@ -1,3 +1,3 @@
 # FaithFill
 
-![FaithFill screenshot](data/images/LoRA_pipeline_overview.png)
+![FaithFill screenshot](images/LoRA_pipeline_overview.png)

@@ -6,7 +6,8 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms as T
 
 ROOT = Path(__file__).resolve().parent.parent
-MASKED_DIR = ROOT / "data" / "masked"
+# MASKED_DIR = ROOT / "data" / "masked"
+MASKED_DIR = ROOT / "data" / "uco3d_masked"
 MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
 
 train_tf = T.Compose([T.Resize((256, 256)), T.RandomResizedCrop(224, scale=(0.7, 1.0)),

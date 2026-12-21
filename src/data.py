@@ -47,3 +47,12 @@ def get_frame_loaders(batch_size=64):
     return (DataLoader(FrameDataset(train, classes, train_tf), batch_size, shuffle=True),
             DataLoader(FrameDataset(val, classes, val_tf), batch_size),
             classes)
+
+from torchvision.datasets import FGVCAircraft
+
+def get_aircraft_loaders(batch_size=32):
+    tr = FGVCAircraft(ROOT / "data", split="trainval", download=True, transform=train_tf)
+    va = FGVCAircraft(ROOT / "data", split="test",     download=True, transform=val_tf)
+    return (DataLoader(tr, batch_size, shuffle=True,  num_workers=0),
+            DataLoader(va, batch_size, shuffle=False, num_workers=0),
+            tr.classes)

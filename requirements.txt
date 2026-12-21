@@ -3,3 +3,7 @@ torchvision
 ultralytics
 opencv-python
 tqdm
+diffusers
+transformers
+accelerate
+huggingface-hub

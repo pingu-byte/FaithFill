@@ -9,3 +9,4 @@ accelerate
 huggingface-hub
 scikit-image
 lpips
+peft

@@ -19,11 +19,13 @@ mask = Image.new("L", img.size, 0)
 ImageDraw.Draw(mask).rectangle([x - 4, y - 4, x + w + 4, y + h + 4], fill=255)
 
 pipe = AutoPipelineForInpainting.from_pretrained(
-    "stable-diffusion-v1-5/stable-diffusion-inpainting", variant="fp16", dtype=torch.float32).to("mps")
+    "stable-diffusion-v1-5/stable-diffusion-inpainting", variant="fp16",
+    dtype=torch.float32, safety_checker=None).to("mps")
+pipe.load_lora_weights(str(ROOT / "lora_toy"))
 pipe.load_ip_adapter("h94/IP-Adapter", subfolder="models", weight_name="ip-adapter_sd15.bin")
 pipe.set_ip_adapter_scale(1.0)          # how strongly to copy the reference (0 to 1)
 
-result = pipe(prompt="a red knitted plush toy", image=img, mask_image=mask,
+result = pipe(prompt="a photo of sks plush toy", image=img, mask_image=mask,
               ip_adapter_image=ref, num_inference_steps=40,
               generator=torch.manual_seed(0)).images[0]
 
@@ -32,4 +34,4 @@ grid = Image.new("RGB", (512 * 3, 512), "white")
 for k, im in enumerate([ref, img, result]): grid.paste(im, (k * 512, 0))
 grid.save(OUT / "inpaint_ref_result.png")
 print("saved", OUT / "inpaint_ref_result.png")
-result.save(OUT / "filled.png")
+result.save(OUT / "filled_lora.png")

@@ -7,3 +7,5 @@ diffusers
 transformers
 accelerate
 huggingface-hub
+scikit-image
+lpips

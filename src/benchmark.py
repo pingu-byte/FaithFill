@@ -55,7 +55,7 @@ def run(name, prompt, ip_scale):
 
 results = [run("no_ref", "a red plush toy", 0.0),
            run("ip_adapter", "a red plush toy", 0.8)]
-pipe.load_lora_weights(str(ROOT / "lora_toy_multi"))
+pipe.load_lora_weights(str(ROOT / "lora_toy_final"))
 results += [run("lora_only", "a photo of sks plush toy", 0.0),
             run("ip+lora", "a photo of sks plush toy", 0.8)]
 

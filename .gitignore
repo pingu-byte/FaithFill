@@ -226,5 +226,7 @@ data/
 videos/
 frames/
 *.pt
-lora_toy/
+lora_toy*/
 figures/
+lora_toy_multi/
+lora_toy_final/

@@ -1,9 +1,10 @@
-"""FaithFill: fill in the hidden part of ANY object, using a few other photos of that same object.
+"""FaithFill: fill in the hidden part of ANY object, using one other photo of that same object.
 
-  python src/faithfill.py --image photo.jpg --refs my_photos/
+  python src/faithfill.py --image photo.jpg --refs other_photo.jpg
 
---image   photo with something hidden          --refs   1+ photos of the SAME object, hidden part visible
---object  optional name, like "plush toy"      --mode   fast (no training) or faithful (trains a LoRA, 3-5 refs)
+--image   photo with something hidden          --refs   one photo of the SAME object with the hidden part
+                                               visible, any background (or a folder with several)
+--object  optional name, like "plush toy"      --mode   fast (no training) or faithful (trains a LoRA)
 
 Without --object, it looks for the thing that all the photos share. Add a name if check.png shows the wrong thing.
 
@@ -12,10 +13,11 @@ What is hidden? Pick one. With none of them, it looks for transparent pixels, th
 --box 120,80,300,260     a rectangle, in pixels (x0,y0,x1,y1)
 --mask mask.png          your own mask, white = fill in
 
---part "head"            optional: name the hidden part. Practice holes then land on it in every reference,
-                         even when the object is turned (otherwise: same relative place on the object)
+--part "face"            optional. The practice holes follow the hidden part by themselves, also when the object
+                         is turned. If red in check.png misses it, name the part to look for it by name
 
 --preview stops before any slow step and saves check.png. Always look at it first.
+--compare-steps          also fill with the LoRA from every 500 steps, to see where it is best
 --truth original.jpg scores the results, when you have the un-hidden photo.
 Everything is saved in runs/<image name>/. If a box in check.png is wrong, fix it in boxes.json and run again.
 """
@@ -28,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODEL = "stable-diffusion-v1-5/stable-diffusion-inpainting"
 DETECTOR = "IDEA-Research/grounding-dino-tiny"
 SIZE, LR, RANK = 512, 1e-4, 8
+TRUTH_MATCH = 0.93                                       # below this, --truth is a different photo
 MARGIN = 1.5                                             # working square = 1.5x the object
 dev = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -41,7 +44,7 @@ def load(path):
 def load_refs(folder, truth):
     refs = {}
     small = lambda a: cv2.resize(a, (32, 32), interpolation=cv2.INTER_AREA).astype(float)
-    for p in sorted(Path(folder).iterdir()):
+    for p in [Path(folder)] if Path(folder).is_file() else sorted(Path(folder).iterdir()):
         if p.suffix.lower() in (".heic", ".heif"): print(f"  skipping {p.name}: export it as JPEG first")
         if p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"): continue
         a = load(p)[0]
@@ -89,6 +92,14 @@ def find_object(target, hole, refs, words):
         best[n] = [float(v) for v in cand[n][int(total.argmax())][1]]
     return best
 
+def segment(a, box):
+    """SAM cut-out of what is in the box, 255 = object. None if SAM finds nothing"""
+    from ultralytics import SAM
+    r = SAM("sam2.1_b.pt")(a[..., ::-1].copy(), bboxes=[box], verbose=False, device=dev)[0]
+    if r.masks is None: return None
+    m = cv2.resize(r.masks.data[0].cpu().numpy().astype(np.uint8), a.shape[1::-1], interpolation=cv2.INTER_NEAREST) * 255
+    return m if m.any() else None
+
 def find_hole(a, alpha, args):
     """full-size mask, 255 = fill in"""
     H, W = a.shape[:2]
@@ -101,13 +112,11 @@ def find_hole(a, alpha, args):
     elif args.remove:
         b = detect(a, args.remove)
         if b is None: sys.exit(f'Could not find "{args.remove}" in the photo. Try other words, --box or --mask.')
-        from ultralytics import SAM
-        r = SAM("sam2.1_b.pt")(a[..., ::-1].copy(), bboxes=[b], verbose=False, device=dev)[0]
-        if r.masks is None: sys.exit("SAM found no mask there. Use --box or --mask.")
-        m = cv2.resize(r.masks.data[0].cpu().numpy().astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) * 255
-        if m.any():                                      # SAM can miss bits like fingernails: close gaps, then grow
-            disk = lambda f: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * max(1, round(f * side_of(bounds(m)))) + 1,) * 2)
-            m = cv2.dilate(cv2.morphologyEx(m, cv2.MORPH_CLOSE, disk(0.06)), disk(0.02))
+        m = segment(a, b)
+        if m is None: sys.exit("SAM found no mask there. Use --box or --mask.")
+        # SAM can miss bits like fingernails: close gaps, then grow
+        disk = lambda f: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * max(1, round(f * side_of(bounds(m)))) + 1,) * 2)
+        m = cv2.dilate(cv2.morphologyEx(m, cv2.MORPH_CLOSE, disk(0.06)), disk(0.02))
     elif (alpha < 10).mean() > 0.001:
         m = (alpha < 10).astype(np.uint8) * 255
     else:
@@ -119,6 +128,24 @@ def find_hole(a, alpha, args):
     if not m.any(): sys.exit("The hidden area is empty. Check --box or --mask.")
     if m.mean() > 0.9 * 255: sys.exit("Almost the whole photo is marked as hidden. In a mask, white = fill in.")
     return m
+
+def check_truth(image, hole, truth):
+    """stop if --truth is a different photo. Compares only the visible part, and allows a small shift or zoom"""
+    N, edge = 160, 14
+    small = lambda a: cv2.GaussianBlur(cv2.resize(a, (N, N), interpolation=cv2.INTER_AREA), (0, 0), 1.5)
+    a, t = small(image)[edge:-edge, edge:-edge], small(truth)
+    seen = cv2.dilate(cv2.resize((hole > 0).astype(np.uint8), (N, N), interpolation=cv2.INTER_AREA), np.ones((7, 7), np.uint8)) == 0
+    seen = np.repeat(seen[edge:-edge, edge:-edge, None], 3, axis=2).astype(np.float32)
+    if seen.mean() < 0.05: print("  note: too little is visible to check that --truth is the same photo"); return
+    best = -1
+    for zoom in (0.92, 0.96, 1, 1.04, 1.08):
+        z = cv2.resize(t, None, fx=zoom, fy=zoom)
+        m = cv2.matchTemplate(z.astype(np.float32), a.astype(np.float32), cv2.TM_CCOEFF_NORMED, mask=seen)
+        best = max(best, float(np.nan_to_num(m, nan=-1, posinf=-1, neginf=-1).max()))
+    print(f"--truth matches the visible part of --image: {best:.2f} (1 = same photo)")
+    if best < TRUTH_MATCH:
+        sys.exit("STOPPED: --truth looks like a different photo from --image, so the scores would mean nothing.\n"
+                 "--truth must be the same photo, with nothing hidden. Check the path, or leave out --truth.")
 
 def bounds(m):
     ys, xs = np.where(m > 0)
@@ -153,6 +180,7 @@ class Task:
     def __init__(self, image, hole, refs, boxes):
         H, W = hole.shape
         self.image, self.refs, self.boxes, self.parts = image, refs, boxes["refs"], boxes.get("parts", {})
+        self.cutouts = {}                                # SAM masks, only used when there is a single reference
         self.obj, hb = boxes["target"], bounds(hole)
         side = max(MARGIN * side_of(self.obj), 1.15 * side_of(hb))
         u = [min(self.obj[0], hb[0]), min(self.obj[1], hb[1]), max(self.obj[2], hb[2]), max(self.obj[3], hb[3])]
@@ -171,7 +199,14 @@ class Task:
         self.keep = torch.from_numpy(((self.hole == 0) & inside).astype(np.float32))[None, None]
         self.hole_t = torch.from_numpy(self.hole / 255.0).float()[None, None]
 
-    def ref_view(self, name, jitter=True):
+    def ref_window(self, name):
+        """square around the object in a reference, at the same scale as the target"""
+        b = self.boxes[name]; H, W = self.refs[name].shape[:2]
+        side = side_of(b) * self.zoom
+        if side > min(H, W): side = max(min(H, W), side_of(b))
+        return fit((b[0] + b[2]) / 2, side, W), fit((b[1] + b[3]) / 2, side, H), side
+
+    def ref_view(self, name, jitter=True, cut=False):
         """a reference at the same scale as the target, with the hole moved to the same place on the object"""
         a, b = self.refs[name], self.boxes[name]
         H, W = a.shape[:2]
@@ -182,14 +217,16 @@ class Task:
         y = fit((b[1] + b[3]) / 2 + r(-.06, .06) * side, side, H)
         # hole crop pixel -> target photo -> place on the object (or its part) -> reference photo -> crop pixel
         part = self.parts.get(name)
-        t, b, j = (bounds(self.hole_full), part, 12) if part else (self.obj, b, 0.1 * SIZE / self.zoom)
+        t, b, j = (bounds(self.hole_full), part, 18) if part else (self.obj, b, 0.1 * SIZE / self.zoom)
         if part: t = [min(max(v, 0), n) for v, n in zip(t, (self.image.shape[1], self.image.shape[0]) * 2)]
         k, g = self.side / SIZE, SIZE / side             # j: without a named part the place is a guess, so vary it more
         sx, sy = (b[2] - b[0]) / (t[2] - t[0]), (b[3] - b[1]) / (t[3] - t[1])
         M = np.float32([[k * sx * g, 0, ((self.x - t[0]) * sx + b[0] - x) * g + r(-j, j)],
                         [0, k * sy * g, ((self.y - t[1]) * sy + b[1] - y) * g + r(-j, j)]])
         m = cv2.warpAffine(self.hole, M, (SIZE, SIZE)) > 127
-        return warp(a, x, y, side), m
+        view = warp(a, x, y, side)
+        if cut: view = np.dstack([view, warp(self.cutouts[name], x, y, side, cv2.BORDER_CONSTANT)])    # 4th channel = object
+        return view, m
 
     def paste(self, res):
         """put the filled hole back into the full-size photo; every other pixel stays as it was"""
@@ -200,6 +237,71 @@ class Task:
         up = cv2.warpAffine(np.array(res), M, (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
         al = (cv2.warpAffine(soft, M, (W, H)) * (self.hole_full > 0))[..., None]
         return Image.fromarray((self.image * (1 - al) + up * al).round().clip(0, 255).astype(np.uint8))
+
+
+# ---------- where is the hidden part in each reference? ----------
+def patch_features(a, dino, grid=37):
+    x = cv2.resize(a, (grid * 14, grid * 14), interpolation=cv2.INTER_AREA) / 255.0
+    x = (x - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225])
+    with torch.no_grad():
+        f = dino(pixel_values=torch.from_numpy(x).permute(2, 0, 1)[None].float()).last_hidden_state[0, 1:]
+    return F.normalize(f, dim=1)
+
+def locate_part(task, grid=37):
+    """{name: box of the hidden part in that reference}, from DINOv2 patches.
+    The hidden part is the part of the object that looks like nothing visible in the target. What is object and what
+    is background? One reference: SAM decides. Several: the object is what the other references have too."""
+    alone = len(task.refs) == 1
+    if alone and not task.cutouts: return {}
+    sure = 0.35 if alone else 0.5                        # a match below this is not trusted
+    from transformers import AutoModel
+    dino = AutoModel.from_pretrained("facebook/dinov2-small")
+    c = SIZE / grid; mid = (np.arange(grid) + 0.5) * c
+    inside = lambda b: np.outer((mid > b[1]) & (mid < b[3]), (mid > b[0]) & (mid < b[2]))
+    k = SIZE / task.side
+    seen = inside([(v - o) * k for v, o in zip(task.obj, (task.x, task.y) * 2)])
+    seen &= cv2.resize(task.hole, (grid, grid), interpolation=cv2.INTER_AREA) < 10
+    if not seen.any(): return {}
+    target = patch_features(task.crop, dino)[torch.from_numpy(seen.ravel())]
+    feat, obj, win = {}, {}, {}
+    for n in task.refs:
+        win[n] = x, y, side = task.ref_window(n)
+        feat[n] = patch_features(warp(task.refs[n], x, y, side), dino)
+        obj[n] = inside([(v - o) * SIZE / side for v, o in zip(task.boxes[n], (x, y) * 2)])
+    best_match = lambda a, b: (a @ b.T).max(1).values
+    hb = bounds(task.hole); hw, hh = hb[2] - hb[0], hb[3] - hb[1]
+    parts = {}
+    for n in task.refs:
+        known = best_match(feat[n], target).reshape(grid, grid).numpy()
+        if alone:
+            cut = warp(task.cutouts[n], *win[n], cv2.BORDER_CONSTANT)
+            cut = cv2.resize(cut, (grid, grid), interpolation=cv2.INTER_AREA) > 127
+            if not cut.any(): return {}
+            heat = np.maximum(1 - known - np.quantile(1 - known[cut], 0.25), 0) * cut
+        else:
+            others = [best_match(feat[n], feat[o][torch.from_numpy(obj[o].ravel())]) for o in task.refs if o != n]
+            heat = np.maximum((sum(others) / len(others)).reshape(grid, grid).numpy() - known, 0) * obj[n]
+        # slide a hole-shaped box over the heat map: hot inside, cold outside, not too far from the expected place
+        m = task.ref_view(n, jitter=False)[1].astype(np.uint8)
+        guess = bounds(m) if m.any() else hb
+        gx, gy = (guess[0] + guess[2]) / 2, (guess[1] + guess[3]) / 2
+        I, mu, sd = cv2.integral(heat.astype(np.float64)), heat.mean(), heat.std() + 1e-6
+        best = (-9, 0, None)
+        for zoom in (1, 1.12, 1.25, 1.4, 1.6) if alone else (0.7, 0.8, 0.9, 1, 1.12, 1.25, 1.4, 1.6):
+            for narrow in (0.85, 1):                     # a turned object looks narrower
+                w, h = max(1, round(hw * zoom * narrow / c)), max(1, round(hh * zoom / c))
+                if w >= grid or h >= grid: continue
+                total, part = I[h:, w:] - I[:-h, w:] - I[h:, :-w] + I[:-h, :-w], w * h / grid ** 2
+                match = (total / grid ** 2 - part * mu) / (sd * np.sqrt(part * (1 - part)))    # correlation, -1 to 1
+                ys, xs = np.mgrid[:match.shape[0], :match.shape[1]]
+                far = (((xs + w / 2) * c - gx) ** 2 + ((ys + h / 2) * c - gy) ** 2) / (SIZE / task.zoom) ** 2 * (2 if alone else 1)
+                i = np.unravel_index((match - far).argmax(), far.shape)
+                if match[i] - far[i] > best[0]:
+                    best = (match[i] - far[i], match[i], [i[1] * c, i[0] * c, (i[1] + w) * c, (i[0] + h) * c])
+        x, y, side = win[n]
+        print(f"  hidden part in {n}: match {best[1]:.2f}" + ("" if best[1] >= sure else ", too weak, using the relative place"))
+        if best[1] >= sure: parts[n] = [float(v * side / SIZE + o) for v, o in zip(best[2], (x, y) * 2)]
+    return parts
 
 
 # ---------- training samples ----------
@@ -217,11 +319,33 @@ def sample(task):
     """returns image, mask (1 = fill in), and where the loss counts"""
     if random.random() < 0.3:                            # visible part of the target photo
         return to_t(task.crop), torch.maximum(random_boxes(), task.hole_t), task.keep
-    a, hole = task.ref_view(random.choice(list(task.refs)))
+    name = random.choice(list(task.refs))
+    a, hole = task.ref_view(name, cut=name in task.cutouts)
+    keep = torch.ones(1, 1, SIZE, SIZE)
+    if name in task.cutouts: a, hole, keep = vary(task, a, hole)
     m = random_boxes()
     if random.random() < 0.6 and hole.mean() > 0.005:    # often hide the same part, like the real task
         m = torch.from_numpy(hole.astype(np.float32))[None, None]
-    return to_t(a), m, torch.ones(1, 1, SIZE, SIZE)
+    return to_t(a), m, keep
+
+def vary(task, a, hole):
+    """one photo is easy to memorize, so tilt it, change the light and swap the background. The loss counts only on
+    the object, so the LoRA learns the object and not the place where the photo was taken"""
+    a, cut = a[..., :3], a[..., 3]
+    M = cv2.getRotationMatrix2D((SIZE / 2, SIZE / 2), random.uniform(-12, 12), random.uniform(0.85, 1.15))
+    a = cv2.warpAffine(a, M, (SIZE, SIZE), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    cut = cv2.warpAffine(cut, M, (SIZE, SIZE))
+    hole = cv2.warpAffine(hole.astype(np.uint8), M, (SIZE, SIZE), flags=cv2.INTER_NEAREST) > 0
+    a = a.astype(np.float32)
+    if random.random() < 0.5:                            # soft colors of the target scene as the new background
+        back = cv2.GaussianBlur(task.crop, (0, 0), random.uniform(15, 60)).astype(np.float32)
+        if random.random() < 0.5: back = back[:, ::-1]
+        al = cv2.GaussianBlur(cut, (0, 0), 1.5)[..., None] / 255.0
+        a = a * al + back * (1 - al)
+    a = a * random.uniform(0.8, 1.2) * np.float32([random.uniform(0.95, 1.05) for _ in range(3)])
+    near = cv2.dilate(cut, np.ones((17, 17), np.uint8)) > 127
+    if not near.any(): near[:] = True
+    return a.clip(0, 255).astype(np.uint8), hole, torch.from_numpy(near.astype(np.float32))[None, None]
 
 def save_check(task, path):
     """row 1: the target, then each reference with its box and practice hole. rows 2-3: 12 training samples"""
@@ -235,9 +359,7 @@ def save_check(task, path):
     top = [tile(warp(task.image, task.x, task.y, task.side), task.hole > 0, box)]
     for n in list(task.refs)[:5]:
         a, m = task.ref_view(n, jitter=False)
-        z = task.boxes[n]; s = side_of(z) * task.zoom; H, W = task.refs[n].shape[:2]
-        if s > min(H, W): s = max(min(H, W), side_of(z))
-        x, y = fit((z[0] + z[2]) / 2, s, W), fit((z[1] + z[3]) / 2, s, H)
+        z = task.boxes[n]; x, y, s = task.ref_window(n)
         top.append(tile(a, m, [(v - o) * SIZE / s for v, o in zip(z, (x, y) * 2)]))
     sheet = Image.new("RGB", (6 * 256, 3 * 256), "white")
     for i, im in enumerate(top): sheet.paste(im, (i * 256, 0))
@@ -283,8 +405,10 @@ def train(task, prompt, steps, out):
         loss.backward(); opt.step(); opt.zero_grad()
         avg.append(loss.item())
         if step % 50 == 0: print(f"step {step}/{steps}  avg loss {np.mean(avg[-50:]):.4f}", flush=True)
-    StableDiffusionInpaintPipeline.save_lora_weights(
-        out, unet_lora_layers=convert_state_dict_to_diffusers(get_peft_model_state_dict(unet)))
+        if step % 500 == 0 or step == steps:
+            StableDiffusionInpaintPipeline.save_lora_weights(
+                out if step == steps else out / f"step{step}",
+                unet_lora_layers=convert_state_dict_to_diffusers(get_peft_model_state_dict(unet)))
     del pipe, vae, unet, te, opt; gc.collect()
     if dev == "mps": torch.mps.empty_cache()
 
@@ -300,7 +424,7 @@ def fill(task, runs, main_ref, seeds, out):
     ref = Image.fromarray(task.ref_view(main_ref, jitter=False)[0])
     results = {}
     for method, prompt, lora in runs:                    # runs without a LoRA must come first
-        if lora: pipe.load_lora_weights(str(lora))
+        if lora: pipe.unload_lora_weights(); pipe.load_lora_weights(str(lora))
         results[method] = []
         for s in range(seeds):
             res = pipe(prompt=prompt, image=Image.fromarray(task.crop), mask_image=Image.fromarray(task.hole),
@@ -337,6 +461,13 @@ def score(task, results, truth, out):
     print("\n" + "\n".join(lines)); (out / "results.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def cutouts(refs, boxes):
+    """with a single reference, SAM separates the object from its background"""
+    if len(refs) != 1: return {}
+    n, a = next(iter(refs.items())); m = segment(a, boxes["refs"][n])
+    if m is None: print("  WARNING: SAM could not cut out the object, so its background will be learned too")
+    return {} if m is None else {n: m}
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--image", required=True); ap.add_argument("--refs", required=True)
@@ -345,6 +476,7 @@ def main():
     for f in ("--remove", "--box", "--mask"): how.add_argument(f)
     ap.add_argument("--part", help='the hidden part, like "head"')
     ap.add_argument("--main-ref", help="reference shown to IP-Adapter (file name, default: the first one)")
+    ap.add_argument("--compare-steps", action="store_true")
     ap.add_argument("--truth"); ap.add_argument("--preview", action="store_true")
     ap.add_argument("--seeds", type=int, default=5); ap.add_argument("--steps", type=int, default=2000)
     args = ap.parse_args()
@@ -354,12 +486,13 @@ def main():
     image, alpha = load(args.image)
     truth = load(args.truth)[0] if args.truth else None
     if truth is not None: truth = cv2.resize(truth, image.shape[1::-1], interpolation=cv2.INTER_AREA)
+    hole = find_hole(image, alpha, args)
+    if truth is not None: check_truth(image, hole, truth)
     refs = load_refs(args.refs, truth)
     if args.main_ref and args.main_ref not in refs: sys.exit(f"--main-ref must be one of: {', '.join(refs)}")
-    hole = find_hole(image, alpha, args)
 
     # boxes are saved, so a wrong one can be fixed by hand. A new photo, hole or object starts over
-    key = hashlib.sha1(image.tobytes() + hole.tobytes() + ((args.object or "") + "|" + (args.part or "")).encode()
+    key = hashlib.sha1(b"v3" + image.tobytes() + hole.tobytes() + ((args.object or "") + "|" + (args.part or "")).encode()
                        + b"".join(n.encode() + a.tobytes() for n, a in refs.items())).hexdigest()[:12]
     bf = out / "boxes.json"
     boxes = json.loads(bf.read_text()) if bf.exists() else {}
@@ -388,23 +521,27 @@ def main():
             q = found_part[0] if found_part else None    # a "part" as big as the object is the object itself
             if q is None: print(f'  "{args.part}" not found in {n}, using the relative place instead')
             else: boxes["parts"][n] = [q[0] + x0, q[1] + y0, q[2] + x0, q[3] + y0]
+        found_refs = {n: a for n, a in refs.items() if n in boxes["refs"]}
+        if found_refs and not args.part:
+            task = Task(image, hole, found_refs, boxes); task.cutouts = cutouts(found_refs, boxes)
+            boxes["parts"] = locate_part(task)
         bf.write_text(json.dumps(boxes, indent=1))
     refs = {n: a for n, a in refs.items() if n in boxes["refs"]}
     if not refs: sys.exit('The object was not found in any reference. Try --object with simple words, like "toy" or "bag".')
-    if args.mode == "faithful" and len(refs) < 3:
-        print(f"  note: only {len(refs)} reference(s). Faithful mode was tested with 4; --mode fast needs just 1")
-
-    task = Task(image, hole, refs, boxes)
+    task = Task(image, hole, refs, boxes); task.cutouts = cutouts(refs, boxes)
     save_check(task, out / "check.png"); print("saved", out / "check.png", "(look at it before a long run)", flush=True)
     if args.preview: return
 
     desc, prompt = f"a photo of a {args.object}" if args.object else "a photo", f"a photo of sks {args.object or 'object'}"
     runs = [("fast", desc, None)] if args.mode == "fast" or truth is not None else []
     if args.mode == "faithful":
-        used = hashlib.sha1((json.dumps(boxes, sort_keys=True) + prompt + str(args.steps)).encode()).hexdigest()[:12]
+        used = hashlib.sha1(("v3" + json.dumps(boxes, sort_keys=True) + prompt + str(args.steps)).encode()).hexdigest()[:12]
         lora = out / f"lora_{used}"                      # reused only for the same photos, boxes and settings
         if (lora / "pytorch_lora_weights.safetensors").exists(): print("LoRA already trained for this photo")
         else: train(task, prompt, args.steps, lora)
+        if args.compare_steps:
+            early = sorted(lora.glob("step*"), key=lambda d: int(d.name[4:]))
+            runs += [(f"lora{d.name[4:]}", prompt, d) for d in early]
         runs.append(("faithful", prompt, lora))
     main_ref = args.main_ref if args.main_ref in refs else next(iter(refs))
     results = fill(task, runs, main_ref, args.seeds, out)

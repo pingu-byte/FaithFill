@@ -10,7 +10,7 @@
 
 *Each column is a different seed. **Top:** IP-Adapter. **Middle:** final LoRA only. **Bottom:** IP-Adapter + final LoRA.*
 
-### Results
+### First Results
 
 Mean over 5 seeds, scored only on the filled-in region.
 
@@ -48,3 +48,22 @@ These were changed together, so their individual effects weren't measured.
 ### Reproduce
 
 Photos are from the [DreamBooth dataset](https://github.com/google/dreambooth) (`monster_toy`).
+
+### Second Results: one reference photo
+
+| Object | Method | PSNR ↑ | SSIM ↑ | LPIPS ↓ | DINO ↑ |
+|---|---|---|---|---|---|
+| Red toy | IP-Adapter | 10.69 | 0.260 | 0.621 | 0.660 |
+| Red toy | LoRA | 11.05 | 0.289 | 0.537 | 0.715 |
+| Sloth | IP-Adapter | 11.03 | 0.151 | 0.429 | 0.861 |
+| Sloth | LoRA | 11.82 | 0.171 | 0.331 | 0.796 |
+| Robot | IP-Adapter | 10.02 | 0.154 | 0.489 | 0.618 |
+| Robot | LoRA | 9.98 | 0.156 | 0.419 | 0.821 |
+| **Average** | IP-Adapter | 10.58 | 0.188 | 0.513 | 0.713 |
+| **Average** | LoRA | 10.95 | 0.205 | 0.429 | 0.777 |
+
+Average of 5 seeds per object. The LoRA wins on LPIPS for all three objects and on DINO for two of three.
+
+Limitations: tested on three toys only, and the automatic hole placement was tuned on these same objects.
+The red toy ran without a text description. The LoRA trains for about an hour per object, can miss details
+at the edges (the robot's ears, the sloth's brown fur), and tends to copy the pose from the reference photo.

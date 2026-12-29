@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react'
 
+// True on the public website, false with npm run dev. The model only runs on your Mac.
+const ONLINE = import.meta.env.PROD
+
 // A box you click to choose a photo. It shows the photo once chosen.
 function PhotoBox({ label, photo, onPick, disabled }) {
   function handleChange(e) {
@@ -110,7 +113,8 @@ export default function App() {
             </label>
           </fieldset>
 
-          <button disabled={!photo || !reference || busy}>{busy ? 'Filling…' : 'Fill'}</button>
+          <button disabled={ONLINE || !photo || !reference || busy}>{busy ? 'Filling…' : 'Fill'}</button>
+          {ONLINE && <p>This is a preview of the page. Filling isn’t available online yet.</p>}
         </form>
       </aside>
 

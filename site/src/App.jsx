@@ -119,7 +119,7 @@ export default function App() {
       </aside>
 
       <main>
-        {photo && (
+        {results.length > 0 && (
           <div className="compare">
             <img src={photo.url} alt="Your photo" />
             {results.length > 0 && (

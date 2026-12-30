@@ -97,7 +97,12 @@ export default function App() {
       <aside>
         <h2>Fill in what’s missing</h2>
         <p>Cover the hidden part with a black box, then add another photo of the same object.</p>
-
+        {ONLINE && (
+          <p className="notice">
+            <strong>Interface preview:</strong> the model needs a GPU, so Fill is off here.{' '}
+            <a href="https://github.com/pingu-byte/FaithFill">See the project on GitHub</a>.
+          </p>
+        )}
         <form onSubmit={handleFill}>
           <PhotoBox label="Photo to fix" photo={photo} onPick={pickPhoto(setPhoto)} disabled={busy} />
           <PhotoBox label="Reference photo" photo={reference} onPick={pickPhoto(setReference)} disabled={busy} />
@@ -114,7 +119,6 @@ export default function App() {
           </fieldset>
 
           <button disabled={ONLINE || !photo || !reference || busy}>{busy ? 'Filling…' : 'Fill'}</button>
-          {ONLINE && <p>This is a preview of the page. Filling isn’t available online yet.</p>}
         </form>
       </aside>
 
